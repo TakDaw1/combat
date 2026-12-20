@@ -1,34 +1,36 @@
 
-name: Build SkinBody
+name: Build RpgCombat
 
 on:
   workflow_dispatch:
+
   push:
     branches:
       - main
       - master
+    paths:
+      - '**.zip'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: read
 
 jobs:
   build:
+    name: Build RpgCombat Plugin
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout repository
+      # ==========================================
+      # 1. CHECKOUT REPOSITORY
+      # ==========================================
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Setup Java
-      - name: Setup Java 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      # 3. Detect source ZIP
-      - name: Detect SkinBody source ZIP
+      # ==========================================
+      # 2. DETECT SOURCE ZIP AND VERSION
+      # ==========================================
+      - name: Detect RpgCombat ZIP
         id: detect
         shell: bash
         run: |
@@ -42,11 +44,17 @@ jobs:
 
           candidates = []
 
-          for path in Path(".").rglob("*.zip"):
+          for path in Path(".").rglob("*"):
+              if not path.is_file():
+                  continue
+
+              if path.suffix.lower() != ".zip":
+                  continue
+
               if ".git" in path.parts or "output" in path.parts:
                   continue
 
-              if not path.name.lower().startswith("skinbody"):
+              if not path.stem.lower().startswith("rpgcombat-source"):
                   continue
 
               try:
@@ -54,52 +62,67 @@ jobs:
                       names = archive.namelist()
 
                       if not any(
-                          x.endswith((
-                              "pom.xml",
-                              "build.gradle",
-                              "build.gradle.kts",
-                              "gradlew"
-                          ))
-                          for x in names
+                          name.endswith("pom.xml")
+                          for name in names
                       ):
                           continue
 
                       match = re.search(
-                          r'(\d+(?:[._-]\d+)*)',
-                          path.stem
+                          r'v?(\d+(?:[._-]\d+)*)',
+                          path.stem,
+                          re.IGNORECASE
                       )
 
                       version = (
-                          tuple(map(int, re.findall(
-                              r'\d+', match.group(1)
-                          )))
-                          if match else (0,)
+                          match.group(1).replace("_", ".").replace("-", ".")
+                          if match else "unversioned"
                       )
 
-                      candidates.append((version, str(path)))
+                      version_key = (
+                          tuple(
+                              int(x)
+                              for x in re.findall(r'\d+', version)
+                          )
+                          if version != "unversioned"
+                          else (-1,)
+                      )
+
+                      candidates.append(
+                          (version_key, path, version)
+                      )
 
               except (zipfile.BadZipFile, OSError):
                   continue
 
           if not candidates:
               raise SystemExit(
-                  "ERROR: SkinBody source ZIP tidak ditemukan!"
+                  "ERROR: RpgCombat source ZIP tidak ditemukan!"
               )
 
-          candidates.sort(reverse=True)
-          selected = candidates[0][1]
+          candidates.sort(
+              key=lambda item: item[0],
+              reverse=True
+          )
 
+          _, selected, version = candidates[0]
+
+          print("================================")
           print("Selected ZIP:", selected)
+          print("Detected version:", version)
+          print("================================")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"zip_path={selected}\n")
+              f.write(f"version={version}\n")
           PY
 
-      # 4. Extract source
-      - name: Extract source
-        shell: bash
+      # ==========================================
+      # 3. EXTRACT SOURCE ZIP
+      # ==========================================
+      - name: Extract source ZIP
         env:
           ZIP_PATH: ${{ steps.detect.outputs.zip_path }}
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -115,6 +138,7 @@ jobs:
           destination = Path("source").resolve()
 
           with zipfile.ZipFile(archive_path) as archive:
+
               for member in archive.infolist():
                   target = (
                       destination / member.filename
@@ -127,90 +151,161 @@ jobs:
 
               archive.extractall(destination)
 
-          print("Extraction successful.")
+          print("Source extraction completed.")
           PY
 
-          find source -maxdepth 5 -type f | sort | head -200
-
-      # 5. Detect build system
-      - name: Detect build system
-        id: buildsystem
+      # ==========================================
+      # 4. LOCATE MAVEN PROJECT
+      # ==========================================
+      - name: Locate Maven project
+        id: project
         shell: bash
         run: |
           set -euo pipefail
 
-          POM=$(find source -type f \
-            -name pom.xml -print -quit)
+          mapfile -t POMS < <(
+            find source -type f -name pom.xml
+          )
 
-          GRADLE=$(find source -type f \
-            \( -name build.gradle -o \
-               -name build.gradle.kts \) \
-            -print -quit)
-
-          if [ -n "$POM" ]; then
-            echo "type=maven" >> "$GITHUB_OUTPUT"
-            echo "project_dir=$(dirname "$POM")" >> "$GITHUB_OUTPUT"
-
-          elif [ -n "$GRADLE" ]; then
-            echo "type=gradle" >> "$GITHUB_OUTPUT"
-            echo "project_dir=$(dirname "$GRADLE")" >> "$GITHUB_OUTPUT"
-
-          else
-            echo "::error::Maven atau Gradle project tidak ditemukan!"
+          if [ "${#POMS[@]}" -eq 0 ]; then
+            echo "::error::pom.xml tidak ditemukan!"
             exit 1
           fi
 
-      # 6. Build Maven
-      - name: Build with Maven
-        if: steps.buildsystem.outputs.type == 'maven'
-        working-directory: ${{ steps.buildsystem.outputs.project_dir }}
-        run: |
-          mvn -B -ntp clean package
-
-      # 7. Build Gradle
-      - name: Build with Gradle
-        if: steps.buildsystem.outputs.type == 'gradle'
-        working-directory: ${{ steps.buildsystem.outputs.project_dir }}
-        shell: bash
-        run: |
-          set -e
-
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            ./gradlew clean build
-          else
-            gradle clean build
+          if [ "${#POMS[@]}" -gt 1 ]; then
+            echo "::error::Ditemukan beberapa pom.xml."
+            printf '%s\n' "${POMS[@]}"
+            exit 1
           fi
 
-      # 8. Collect artifacts
-      - name: Collect build artifacts
+          POM="${POMS[0]}"
+          PROJECT_DIR="$(dirname "$POM")"
+
+          echo "Maven project: $PROJECT_DIR"
+
+          echo "pom_path=$POM" >> "$GITHUB_OUTPUT"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      # ==========================================
+      # 5. SETUP JAVA 25
+      # ==========================================
+      - name: Setup Java 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: ${{ steps.project.outputs.pom_path }}
+
+      # ==========================================
+      # 6. BUILD MAVEN
+      # ==========================================
+      - name: Build RpgCombat
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "================================"
+          echo "Building RpgCombat"
+          echo "Java Version:"
+          java -version
+          echo "Maven Version:"
+          mvn -version
+          echo "================================"
+
+          SUCCESS=0
+
+          for ATTEMPT in 1 2 3; do
+
+            echo "Build attempt $ATTEMPT / 3"
+
+            if mvn -B -ntp package \
+              -Dmaven.wagon.http.retryHandler.count=5; then
+
+              SUCCESS=1
+              break
+            fi
+
+            if [ "$ATTEMPT" -lt 3 ]; then
+              WAIT=$((ATTEMPT * 20))
+              echo "Build gagal. Menunggu ${WAIT} detik..."
+              sleep "$WAIT"
+            fi
+
+          done
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "::error::Maven build gagal setelah 3 percobaan."
+            exit 1
+          fi
+
+          echo "BUILD SUCCESS!"
+
+      # ==========================================
+      # 7. COLLECT AND RENAME JAR
+      # ==========================================
+      - name: Collect generated JAR
+        env:
+          VERSION: ${{ steps.detect.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p output
 
-          find source -type f \
-            \( -path "*/target/*.jar" \
-            -o -path "*/build/libs/*.jar" \) \
-            ! -name "*-sources.jar" \
-            ! -name "*-javadoc.jar" \
-            -exec cp -t output/ {} +
+          mapfile -t JARS < <(
+            find source -type f \
+              -path "*/target/*.jar" \
+              ! -name "*-sources.jar" \
+              ! -name "*-javadoc.jar"
+          )
 
-          if ! find output -name "*.jar" | grep -q .; then
-            echo "::error::Tidak ada file JAR hasil build!"
+          if [ "${#JARS[@]}" -eq 0 ]; then
+            echo "::error::JAR hasil build tidak ditemukan!"
             exit 1
           fi
 
-          echo "Build output:"
+          if [ "${#JARS[@]}" -gt 1 ]; then
+            echo "::error::Ditemukan beberapa JAR. Perlu menentukan JAR utama."
+            printf '%s\n' "${JARS[@]}"
+            exit 1
+          fi
+
+          OUTPUT_NAME="RpgCombat-${VERSION}.jar"
+
+          cp "${JARS[0]}" "output/${OUTPUT_NAME}"
+
+          echo "================================"
+          echo "BUILD OUTPUT"
+          echo "================================"
+
           ls -lh output/
 
-      # 9. Upload artifacts
-      - name: Upload SkinBody
+      # ==========================================
+      # 8. UPLOAD ARTIFACT
+      # ==========================================
+      - name: Upload RpgCombat JAR
         uses: actions/upload-artifact@v4
         with:
-          name: SkinBody-Build
+          name: RpgCombat-${{ steps.detect.outputs.version }}
           path: output/*.jar
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
+
+      # ==========================================
+      # 9. BUILD SUMMARY
+      # ==========================================
+      - name: Build Summary
+        if: success()
+        env:
+          VERSION: ${{ steps.detect.outputs.version }}
+        run: |
+          echo "## RpgCombat Build Successful" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Java: 25" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Minecraft: 1.21.11" >> "$GITHUB_STEP_SUMMARY"
+          echo "- BetterModel: 3.9.0" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Output: RpgCombat-${VERSION}.jar" >> "$GITHUB_STEP_SUMMARY"
           
