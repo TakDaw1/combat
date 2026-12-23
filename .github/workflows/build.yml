@@ -1,179 +1,154 @@
 
-name: Build RpgCombat
+name: Build FantasyCombat
 
 on:
-  workflow_dispatch:
-
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
     paths:
-      - '**.zip'
+      - '**/*.zip'
       - '.github/workflows/build.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build RpgCombat Plugin
     runs-on: ubuntu-latest
 
     steps:
-      # ==========================================
-      # 1. CHECKOUT REPOSITORY
-      # ==========================================
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # ==========================================
-      # 2. DETECT SOURCE ZIP AND VERSION
-      # ==========================================
-      - name: Detect RpgCombat ZIP
+      - name: Detect FantasyCombat source ZIP
         id: detect
         shell: bash
         run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
+          python3 <<'PY'
           import os
           import re
           import zipfile
-          from pathlib import Path
 
           candidates = []
 
-          for path in Path(".").rglob("*"):
-              if not path.is_file():
-                  continue
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d != ".git"]
 
-              if path.suffix.lower() != ".zip":
-                  continue
+              for filename in files:
+                  if not filename.lower().endswith(".zip"):
+                      continue
 
-              if ".git" in path.parts or "output" in path.parts:
-                  continue
+                  if not filename.lower().startswith("fantasycombat"):
+                      continue
 
-              if not path.stem.lower().startswith("rpgcombat-source"):
-                  continue
+                  path = os.path.join(root, filename)
 
-              try:
-                  with zipfile.ZipFile(path) as archive:
-                      names = archive.namelist()
+                  try:
+                      with zipfile.ZipFile(path) as z:
+                          poms = [
+                              n for n in z.namelist()
+                              if n == "pom.xml" or n.endswith("/pom.xml")
+                          ]
 
-                      if not any(
-                          name.endswith("pom.xml")
-                          for name in names
-                      ):
-                          continue
+                          if len(poms) != 1:
+                              continue
 
-                      match = re.search(
-                          r'v?(\d+(?:[._-]\d+)*)',
-                          path.stem,
-                          re.IGNORECASE
-                      )
-
-                      version = (
-                          match.group(1).replace("_", ".").replace("-", ".")
-                          if match else "unversioned"
-                      )
-
-                      version_key = (
-                          tuple(
-                              int(x)
-                              for x in re.findall(r'\d+', version)
+                          pom = z.read(poms[0]).decode(
+                              "utf-8", errors="replace"
                           )
-                          if version != "unversioned"
-                          else (-1,)
-                      )
 
-                      candidates.append(
-                          (version_key, path, version)
-                      )
+                          match = re.search(
+                              r"<version>\s*([^<]+)\s*</version>",
+                              pom
+                          )
 
-              except (zipfile.BadZipFile, OSError):
-                  continue
+                          pom_version = (
+                              match.group(1).strip()
+                              if match else "1.0.0"
+                          )
+
+                          stem = os.path.splitext(filename)[0]
+
+                          # Versi dari nama ZIP, misalnya v0.1
+                          version_match = re.search(
+                              r"(?:^|[-_])v?(\d+(?:[._-]\d+)*)",
+                              stem,
+                              re.IGNORECASE
+                          )
+
+                          version = (
+                              version_match.group(1)
+                              if version_match else pom_version
+                          )
+
+                          version = version.replace("_", ".").replace("-", ".")
+
+                          key = tuple(
+                              int(x) for x in re.findall(r"\d+", version)
+                          )
+
+                          candidates.append((key, path, version))
+
+                  except Exception as e:
+                      print(f"Skipping {path}: {e}")
 
           if not candidates:
               raise SystemExit(
-                  "ERROR: RpgCombat source ZIP tidak ditemukan!"
+                  "FantasyCombat source ZIP containing pom.xml not found."
               )
 
-          candidates.sort(
-              key=lambda item: item[0],
-              reverse=True
-          )
+          candidates.sort(key=lambda x: x[0])
+          _, selected, version = candidates[-1]
 
-          _, selected, version = candidates[0]
-
-          print("================================")
           print("Selected ZIP:", selected)
-          print("Detected version:", version)
-          print("================================")
+          print("Version:", version)
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"zip_path={selected}\n")
               f.write(f"version={version}\n")
           PY
 
-      # ==========================================
-      # 3. EXTRACT SOURCE ZIP
-      # ==========================================
       - name: Extract source ZIP
+        shell: bash
         env:
           ZIP_PATH: ${{ steps.detect.outputs.zip_path }}
-        shell: bash
         run: |
-          set -euo pipefail
-
-          rm -rf source
-          mkdir -p source
-
-          python3 - <<'PY'
-          import os
+          python3 <<'PY'
           import zipfile
-          from pathlib import Path
+          import os
 
-          archive_path = Path(os.environ["ZIP_PATH"])
-          destination = Path("source").resolve()
+          source = os.environ["ZIP_PATH"]
+          destination = os.path.realpath("source")
 
-          with zipfile.ZipFile(archive_path) as archive:
+          os.makedirs(destination, exist_ok=True)
 
-              for member in archive.infolist():
-                  target = (
-                      destination / member.filename
-                  ).resolve()
+          with zipfile.ZipFile(source) as z:
+              for item in z.infolist():
+                  target = os.path.realpath(
+                      os.path.join(destination, item.filename)
+                  )
 
-                  if not target.is_relative_to(destination):
-                      raise SystemExit(
-                          f"Unsafe ZIP path: {member.filename}"
+                  if not target.startswith(destination + os.sep) \
+                     and target != destination:
+                      raise Exception(
+                          f"Unsafe ZIP entry: {item.filename}"
                       )
 
-              archive.extractall(destination)
+              z.extractall(destination)
 
-          print("Source extraction completed.")
+          print("Source extracted successfully.")
           PY
 
-      # ==========================================
-      # 4. LOCATE MAVEN PROJECT
-      # ==========================================
       - name: Locate Maven project
         id: project
         shell: bash
         run: |
-          set -euo pipefail
-
           mapfile -t POMS < <(
             find source -type f -name pom.xml
           )
 
-          if [ "${#POMS[@]}" -eq 0 ]; then
-            echo "::error::pom.xml tidak ditemukan!"
-            exit 1
-          fi
-
-          if [ "${#POMS[@]}" -gt 1 ]; then
-            echo "::error::Ditemukan beberapa pom.xml."
+          if [ "${#POMS[@]}" -ne 1 ]; then
+            echo "Expected exactly one pom.xml."
             printf '%s\n' "${POMS[@]}"
             exit 1
           fi
@@ -181,14 +156,11 @@ jobs:
           POM="${POMS[0]}"
           PROJECT_DIR="$(dirname "$POM")"
 
-          echo "Maven project: $PROJECT_DIR"
-
           echo "pom_path=$POM" >> "$GITHUB_OUTPUT"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-      # ==========================================
-      # 5. SETUP JAVA 25
-      # ==========================================
+          echo "Project: $PROJECT_DIR"
+
       - name: Setup Java 25
         uses: actions/setup-java@v5
         with:
@@ -197,115 +169,76 @@ jobs:
           cache: maven
           cache-dependency-path: ${{ steps.project.outputs.pom_path }}
 
-      # ==========================================
-      # 6. BUILD MAVEN
-      # ==========================================
-      - name: Build RpgCombat
+      - name: Build FantasyCombat
         working-directory: ${{ steps.project.outputs.project_dir }}
         shell: bash
         run: |
-          set -euo pipefail
+          set -e
 
-          echo "================================"
-          echo "Building RpgCombat"
-          echo "Java Version:"
-          java -version
-          echo "Maven Version:"
-          mvn -version
-          echo "================================"
-
-          SUCCESS=0
-
-          for ATTEMPT in 1 2 3; do
-
-            echo "Build attempt $ATTEMPT / 3"
+          for attempt in 1 2 3; do
+            echo "Maven build attempt $attempt / 3"
 
             if mvn -B -ntp package \
               -Dmaven.wagon.http.retryHandler.count=5; then
-
-              SUCCESS=1
               break
             fi
 
-            if [ "$ATTEMPT" -lt 3 ]; then
-              WAIT=$((ATTEMPT * 20))
-              echo "Build gagal. Menunggu ${WAIT} detik..."
-              sleep "$WAIT"
+            if [ "$attempt" -eq 3 ]; then
+              echo "Build failed."
+              exit 1
             fi
 
+            sleep $((attempt * 20))
           done
 
-          if [ "$SUCCESS" -ne 1 ]; then
-            echo "::error::Maven build gagal setelah 3 percobaan."
-            exit 1
-          fi
-
-          echo "BUILD SUCCESS!"
-
-      # ==========================================
-      # 7. COLLECT AND RENAME JAR
-      # ==========================================
-      - name: Collect generated JAR
+      - name: Collect FantasyCombat JAR
+        shell: bash
         env:
           VERSION: ${{ steps.detect.outputs.version }}
-        shell: bash
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
         run: |
-          set -euo pipefail
+          set -e
 
           mkdir -p output
 
           mapfile -t JARS < <(
-            find source -type f \
-              -path "*/target/*.jar" \
-              ! -name "*-sources.jar" \
-              ! -name "*-javadoc.jar"
+            find "$PROJECT_DIR/target" \
+              -maxdepth 1 \
+              -type f \
+              -name '*.jar' \
+              ! -name '*-sources.jar' \
+              ! -name '*-javadoc.jar' \
+              ! -name 'original-*.jar'
           )
 
-          if [ "${#JARS[@]}" -eq 0 ]; then
-            echo "::error::JAR hasil build tidak ditemukan!"
-            exit 1
-          fi
-
-          if [ "${#JARS[@]}" -gt 1 ]; then
-            echo "::error::Ditemukan beberapa JAR. Perlu menentukan JAR utama."
+          if [ "${#JARS[@]}" -ne 1 ]; then
+            echo "Expected exactly one plugin JAR."
             printf '%s\n' "${JARS[@]}"
             exit 1
           fi
 
-          OUTPUT_NAME="RpgCombat-${VERSION}.jar"
+          cp "${JARS[0]}" \
+            "output/FantasyCombat-v${VERSION}.jar"
 
-          cp "${JARS[0]}" "output/${OUTPUT_NAME}"
+          echo "Generated JAR:"
+          ls -lh output
 
-          echo "================================"
-          echo "BUILD OUTPUT"
-          echo "================================"
-
-          ls -lh output/
-
-      # ==========================================
-      # 8. UPLOAD ARTIFACT
-      # ==========================================
-      - name: Upload RpgCombat JAR
+      - name: Upload FantasyCombat
         uses: actions/upload-artifact@v4
         with:
-          name: RpgCombat-${{ steps.detect.outputs.version }}
+          name: FantasyCombat-v${{ steps.detect.outputs.version }}
           path: output/*.jar
-          if-no-files-found: error
           retention-days: 30
 
-      # ==========================================
-      # 9. BUILD SUMMARY
-      # ==========================================
       - name: Build Summary
-        if: success()
         env:
           VERSION: ${{ steps.detect.outputs.version }}
         run: |
-          echo "## RpgCombat Build Successful" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Version: ${VERSION}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Java: 25" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Minecraft: 1.21.11" >> "$GITHUB_STEP_SUMMARY"
-          echo "- BetterModel: 3.9.0" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Output: RpgCombat-${VERSION}.jar" >> "$GITHUB_STEP_SUMMARY"
-          
+          {
+            echo "## FantasyCombat Build Successful"
+            echo ""
+            echo "- Version: $VERSION"
+            echo "- Java: 25"
+            echo "- Target: Paper 1.21.11"
+            echo "- Output: FantasyCombat-v${VERSION}.jar"
+          } >> "$GITHUB_STEP_SUMMARY"
